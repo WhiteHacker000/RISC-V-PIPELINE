@@ -1,42 +1,619 @@
-# Processor Architecture
+# Five-Stage Pipelined RISC-V Processor Architecture
 
-The core implements a single-issue, in-order 32-bit datapath with stages IF → ID → EX → MEM → WB. Supported instructions are ADD, SUB, ADDI, LW, SW, BEQ, and BNE. Other RV32I operations, exceptions, interrupts, byte/halfword accesses, and privilege modes are unsupported.
+This document specifies the microarchitecture of the single-issue, in-order 32-bit RISC-V processor implemented in SystemVerilog. The processor executes a seven-instruction subset of the RV32I unprivileged specification with complete hardware hazard resolution, forwarding, branch recovery, and retirement performance instrumentation.
 
-## Stages and pipeline state
+---
 
-- **IF:** asynchronous instruction-memory lookup using the PC; normally advances by four.
-- **ID:** opcode/control/immediate decode and two register reads. A WB-to-ID bypass handles a same-cycle write/read dependency.
-- **EX:** ALU arithmetic and branch comparison. Branch target is `ID/EX.PC + B-immediate`; BEQ takes on equality and BNE takes on inequality.
-- **MEM:** aligned word data-memory access.
-- **WB:** selects the load value or ALU result and writes nonzero `rd`.
+## 1. Architectural Overview
 
-IF/ID stores PC, PC+4, and instruction. ID/EX carries PC, operand values, immediate, register indices, ALU selection, and side-effect controls. EX/MEM carries ALU/store results and memory/writeback controls. MEM/WB carries load/ALU results and register-write controls. Pipeline-register reset is synchronous active-low; PC reset is asynchronous active-low.
+The processor implements a classical five-stage pipeline: **Instruction Fetch (IF)**, **Instruction Decode / Register Read (ID)**, **Execute / Address Calculation (EX)**, **Memory Access (MEM)**, and **Write-Back (WB)**.
 
-## Hazards and priority
+```mermaid
+flowchart LR
+    subgraph IF["1. IF (Instruction Fetch)"]
+        PC["PC Register"] --> IMEM["Instruction Memory"]
+        PC --> PC4["PC + 4 Adder"]
+    end
 
-`forwarding_unit` selects EX/MEM before MEM/WB independently for both operands; x0 is excluded and an EX/MEM load is not forwarded. The load-use detector stalls PC and IF/ID for one cycle when an ID/EX load destination matches a source actually used by IF/ID, and flushes ID/EX to inject a bubble. A taken EX branch redirects PC and flushes IF/ID and ID/EX; redirect wins over a simultaneous decode stall. Older EX/MEM and MEM/WB instructions continue normally. These controls prevent younger wrong-path register and memory side effects.
+    subgraph ID["2. ID (Decode / Register Read)"]
+        DEC["Decoder & Control Unit"]
+        RF["Register File (32x32)"]
+        IMM["Immediate Generator"]
+        BYP["WB-to-ID Bypass"]
+    end
 
-```text
-        +------+    +------+    +------+    +------+    +------+
-PC --->|  IF  |--->|  ID  |--->|  EX  |--->| MEM  |--->|  WB  |
-        +------+ IF/ID    ID/EX     EX/MEM     MEM/WB
-                      ^      ^
-                      |      +-- forwarding from EX/MEM and MEM/WB
-                      +--------- load-use interlock / branch flush
+    subgraph EX["3. EX (Execute / Branch)"]
+        FWD_A["Operand A MUX"]
+        FWD_B["Operand B MUX"]
+        ALU_MOD["32-bit ALU"]
+        BR_ADD["Branch Adder"]
+        BR_COND["Branch Comparator"]
+    end
+
+    subgraph MEM["4. MEM (Data Memory)"]
+        DMEM["Data Memory (256 Words)"]
+    end
+
+    subgraph WB["5. WB (Write-Back)"]
+        WB_MUX["MemToReg MUX"]
+    end
+
+    IF -->|"IF/ID Register"| ID
+    ID -->|"ID/EX Register"| EX
+    EX -->|"EX/MEM Register"| MEM
+    MEM -->|"MEM/WB Register"| WB
+
+    WB_MUX -.->|"Distance-3 Bypass"| BYP
+    WB_MUX -.->|"WB Commit"| RF
+    MEM -.->|"EX/MEM Forwarding"| FWD_A
+    MEM -.->|"EX/MEM Forwarding"| FWD_B
+    WB -.->|"MEM/WB Forwarding"| FWD_A
+    WB -.->|"MEM/WB Forwarding"| FWD_B
+    BR_COND -.->|"Branch Redirect & Flush"| PC
+    BR_COND -.->|"Flush IF/ID & ID/EX"| IF
 ```
 
-Instruction and data memories are separate arrays, avoiding a unified-memory structural conflict. Data memory is word addressed through aligned byte addresses. No cache or architectural exception behavior is implemented.
+### 1.1 Supported Instruction Subset
 
-## Program termination and NOP validity
+The core implements seven RV32I instructions. Each instruction represents a distinct pipeline behavior:
 
-The simulation harness passes `IMEM_PROGRAM_LENGTH` to each `riscv_top` instance.
-Instruction memory reports a fetched word as valid when its aligned word address
-is below that length. The instruction bits do not determine validity: the
-canonical `0x00000013` NOP is therefore a normal valid `ADDI x0,x0,0` within a
-program. Fetches at and after the program length return the same NOP bits but
-carry `instruction_valid=0`. Validity advances beside IF/ID, ID/EX, EX/MEM and
-MEM/WB, holding on a stall and clearing on a flush. Simulation completion is
-reported only after no valid fetch or pipeline entry remains, so final valid
-instructions drain through WB. The testbench must provide a length matching the
-number of instruction words in the loaded file; this is a simulation contract,
-not an ISA instruction or datapath control.
+| Instruction | Type | Opcode | Funct3 | Funct7 | Datapath Execution Summary |
+|---|:---:|:---:|:---:|:---:|---|
+| **ADD** | R | `0110011` | `000` | `0000000` | $rd \leftarrow rs1 + rs2$ |
+| **SUB** | R | `0110011` | `000` | `0100000` | $rd \leftarrow rs1 - rs2$ |
+| **ADDI** | I | `0010011` | `000` | -- | $rd \leftarrow rs1 + \text{sign\_ext}(\text{imm}[11:0])$ |
+| **LW** | I | `0000011` | `010` | -- | $rd \leftarrow \text{DataMem}[rs1 + \text{sign\_ext}(\text{imm}[11:0])]$ |
+| **SW** | S | `0100011` | `010` | -- | $\text{DataMem}[rs1 + \text{sign\_ext}(\text{imm}[11:0])] \leftarrow rs2$ |
+| **BEQ** | B | `1100011` | `000` | -- | $\text{if } (rs1 == rs2) \text{ then } PC \leftarrow PC + \text{sign\_ext}(\text{imm})$ |
+| **BNE** | B | `1100011` | `001` | -- | $\text{if } (rs1 \neq rs2) \text{ then } PC \leftarrow PC + \text{sign\_ext}(\text{imm})$ |
+
+### 1.2 Memory Organization
+
+The processor employs a Harvard memory architecture with completely separate instruction and data memories:
+- **Instruction Memory (`instruction_memory`):** 256 words (1024 bytes), 32-bit read-only address space accessed asynchronously using the byte address generated by the PC. Unaligned accesses (`address[1:0] != 2'b00`) or out-of-range addresses return the canonical NOP (`0x00000013`).
+- **Data Memory (`data_memory`):** 256 words (1024 bytes), word-addressable RAM. Writes are synchronous on the rising clock edge; reads are asynchronous. Only aligned word accesses are supported (`address[1:0] == 2'b00`).
+- **No Structural Conflicts:** Because instruction fetch and data memory access access distinct physical arrays, memory accesses in IF and MEM never contend for ports.
+
+### 1.3 Clock and Reset Strategy
+
+- **Single Clock Domain:** The entire core runs on a single positive-edge clock (`clk`).
+- **Asynchronous PC Reset:** The program counter (`program_counter`) uses an asynchronous active-low reset (`rst_n`), ensuring $PC = 0$ immediately upon reset assertion without requiring a clock edge.
+- **Synchronous Pipeline Register Reset:** All four pipeline registers (`if_id`, `id_ex`, `ex_mem`, `mem_wb`) use synchronous active-low reset on `posedge clk`.
+- **Write-Enable Gating:** The register file and data memory write enables are explicitly gated with `rst_n` (`write_enable = rst_n && wb_reg_write`, `mem_write = rst_n && exmem_mem_write`) to prevent spurious memory or register corruptions during reset transitions.
+
+---
+
+## 2. Complete Five-Stage Datapath
+
+The complete datapath integrates 15 SystemVerilog modules into `riscv_top.sv`.
+
+```mermaid
+flowchart TD
+    subgraph S_IF["Instruction Fetch (IF)"]
+        PC["program_counter<br/>(current_pc)"]
+        PC_ADD["+4 Adder<br/>(pc_plus4)"]
+        IMEM["instruction_memory<br/>(instruction_fetch)"]
+        PC --> PC_ADD
+        PC --> IMEM
+    end
+
+    IFID[["IF/ID Pipeline Register<br/>(Holds on stall_ifid; Clears to NOP on ex_branch_taken)"]]
+    S_IF --> IFID
+
+    subgraph S_ID["Instruction Decode (ID)"]
+        IFID_PC["ifid_pc, ifid_pc_plus4"]
+        IFID_INST["ifid_instruction"]
+        CTRL["control_unit & main_decoder<br/>(decode_reg_write, decode_alu_control, etc.)"]
+        IMM_GEN["immediate_generator<br/>(decode_immediate)"]
+        RF["register_file<br/>(x0-x31, 2 Read Ports)"]
+        BYPASS["WB-to-ID Internal Bypass<br/>(Checks wb_rd == decode_rs1/rs2)"]
+        HDU["hazard_detection_unit<br/>(Checks idex_mem_read & rs match)"]
+
+        IFID_INST --> CTRL
+        IFID_INST --> IMM_GEN
+        IFID_INST --> RF
+        RF --> BYPASS
+        IFID_INST --> HDU
+    end
+
+    IDEX[["ID/EX Pipeline Register<br/>(Clears to bubble on flush_idex)"]]
+    S_ID --> IDEX
+
+    subgraph S_EX["Execute (EX)"]
+        FWD["forwarding_unit<br/>(Selects EX/MEM, MEM/WB, or ID/EX)"]
+        MUX_A["Forwarding MUX A<br/>(ex_forwarded_rs1)"]
+        MUX_B["Forwarding MUX B<br/>(ex_forwarded_rs2)"]
+        ALU_SRC["ALU Src B MUX<br/>(ex_alu_operand_b)"]
+        CORE_ALU["alu<br/>(ex_alu_result, ex_alu_zero)"]
+        BR_ADDER["Branch Adder<br/>(idex_pc + idex_immediate)"]
+        BR_EVAL["Branch Decision<br/>(ex_branch_taken)"]
+
+        FWD --> MUX_A
+        FWD --> MUX_B
+        MUX_B --> ALU_SRC
+        MUX_A --> CORE_ALU
+        ALU_SRC --> CORE_ALU
+        CORE_ALU --> BR_EVAL
+        BR_ADDER --> BR_EVAL
+    end
+
+    EXMEM[["EX/MEM Pipeline Register<br/>(Captures ALU result, store data, rd, controls)"]]
+    S_EX --> EXMEM
+
+    subgraph S_MEM["Memory Access (MEM)"]
+        DMEM_CORE["data_memory<br/>(Word read/write)"]
+        EXMEM_ALU["exmem_alu_result (Address)"]
+        EXMEM_DATA["exmem_store_data (Write Data)"]
+        EXMEM_ALU --> DMEM_CORE
+        EXMEM_DATA --> DMEM_CORE
+    end
+
+    MEMWB[["MEM/WB Pipeline Register<br/>(Captures mem_read_data, alu_result, rd, controls)"]]
+    S_MEM --> MEMWB
+
+    subgraph S_WB["Write-Back (WB)"]
+        MUX_WB["wb_mem_to_reg MUX<br/>(wb_write_data)"]
+        COMMIT["Register File Write Port<br/>(wb_rd, wb_reg_write)"]
+        MUX_WB --> COMMIT
+    end
+
+    %% Feedback Paths
+    BR_EVAL == "ex_branch_target & ex_branch_taken" ==> PC
+    BR_EVAL == "flush IF/ID" ==> IFID
+    HDU == "stall_pc, stall_ifid" ==> PC
+    HDU == "stall_ifid" ==> IFID
+    HDU == "flush_idex" ==> IDEX
+    EXMEM == "Forward EX/MEM ALU Result" ==> FWD
+    MEMWB == "Forward MEM/WB Result" ==> FWD
+    MUX_WB == "WB-to-ID Bypass" ==> BYPASS
+```
+
+### 2.1 Complete Interconnect Signal Matrix
+
+| Signal Name | Source | Destination(s) | Bit Width | Description |
+|---|---|---|:---:|---|
+| `pc_current` | `u_program_counter` | `u_instruction_memory`, `u_if_id`, PC+4 adder | 32 | Current program counter address |
+| `pc_plus4` | IF Adder | `u_if_id` | 32 | Sequential next PC ($PC + 4$) |
+| `instruction_fetch` | `u_instruction_memory` | `u_if_id` | 32 | Raw fetched instruction word |
+| `instruction_fetch_valid` | `u_instruction_memory` | `ifid_perf_valid` tracking | 1 | High when fetched word is within program length |
+| `ifid_pc`, `ifid_pc_plus4` | `u_if_id` | `u_id_ex` | 32 | Pipelined program counter values |
+| `ifid_instruction` | `u_if_id` | `u_control_unit`, `u_immediate_generator`, `u_register_file`, `u_hazard_detection_unit` | 32 | Instruction word in Decode stage |
+| `decode_immediate` | `u_immediate_generator`| `u_id_ex` | 32 | Sign-extended 32-bit immediate |
+| `decode_rs1_data` | WB-to-ID Bypass | `u_id_ex` | 32 | Operand 1 data (from RF or WB bypass) |
+| `decode_rs2_data` | WB-to-ID Bypass | `u_id_ex` | 32 | Operand 2 data (from RF or WB bypass) |
+| `decode_reg_write` | `u_control_unit` | `u_id_ex` | 1 | Register file write enable control |
+| `decode_mem_read` | `u_control_unit` | `u_id_ex` | 1 | Data memory read enable control |
+| `decode_mem_write` | `u_control_unit` | `u_id_ex` | 1 | Data memory write enable control |
+| `decode_branch` | `u_control_unit` | `u_id_ex` | 1 | Conditional branch instruction flag |
+| `decode_branch_not_equal` | `u_control_unit` | `u_id_ex` | 1 | Branch condition inverter (1 for BNE, 0 for BEQ) |
+| `decode_alu_src` | `u_control_unit` | `u_id_ex` | 1 | Selects immediate (1) vs. register (0) for ALU input B |
+| `decode_alu_control` | `u_control_unit` | `u_id_ex` | 3 | ALU operation selector |
+| `decode_mem_to_reg` | `u_control_unit` | `u_id_ex` | 1 | Write-back multiplexer selector (1: Memory, 0: ALU) |
+| `forward_a`, `forward_b` | `u_forwarding_unit` | EX Forwarding MUXes | 2 | Forwarding selectors for ALU operands A and B |
+| `ex_forwarded_rs1` | EX MUX A | `u_alu.operand_a` | 32 | Operand A after forwarding resolution |
+| `ex_forwarded_rs2` | EX MUX B | EX ALU Src MUX, `u_ex_mem.store_data_in` | 32 | Operand B after forwarding resolution |
+| `ex_alu_result` | `u_alu` | `u_ex_mem.alu_result_in` | 32 | 32-bit ALU computation result |
+| `ex_alu_zero` | `u_alu` | Branch decision logic | 1 | High when `ex_alu_result == 0` |
+| `ex_branch_target` | EX Branch Adder | `u_program_counter`, `u_ex_mem` | 32 | Target PC ($ID/EX.PC + ID/EX.Immediate$) |
+| `ex_branch_taken` | EX Branch Logic | `u_program_counter`, `u_if_id`, `u_hazard_detection_unit` | 1 | Asserted when branch condition evaluates true |
+| `exmem_alu_result` | `u_ex_mem` | `u_data_memory.address`, `u_forwarding_unit`, `u_mem_wb` | 32 | Pipelined ALU result / Memory byte address |
+| `exmem_store_data` | `u_ex_mem` | `u_data_memory.write_data` | 32 | Store data passed from forwarded rs2 |
+| `mem_read_data` | `u_data_memory` | `u_mem_wb.mem_read_data_in` | 32 | Raw word read from data memory |
+| `wb_write_data` | WB MUX | `u_register_file.write_data`, WB-to-ID Bypass, Forwarding Unit | 32 | Final value committed to destination register |
+| `stall_pc`, `stall_ifid`| `u_hazard_detection_unit` | `u_program_counter`, `u_if_id` | 1 | Interlock stall signals (hold PC and IF/ID) |
+| `flush_idex` | `u_hazard_detection_unit` | `u_id_ex.flush` | 1 | Synchronously clears ID/EX control bits to 0 |
+
+---
+
+## 3. Pipeline Stage Responsibilities
+
+### 3.1 Instruction Fetch (IF)
+- **Primary Function:** Fetches the instruction at `current_pc` and calculates the sequential address `current_pc + 4`.
+- **Microarchitecture:**
+  - `program_counter`: Maintains the 32-bit program counter register. It updates on each `posedge clk`.
+  - Next-PC Arbitration:
+    1. Reset assertion (`!rst_n`): sets `current_pc <= 32'h0`.
+    2. Branch taken (`branch_taken`): sets `current_pc <= branch_target`.
+    3. Pipeline stall (`stall`): retains `current_pc`.
+    4. Normal increment: sets `current_pc <= current_pc + 4`.
+  - `instruction_memory`: Asynchronously translates `current_pc[31:2]` to fetch a 32-bit word. Checks alignment (`current_pc[1:0] == 2'b00`) and bounds (`word_address < DEPTH`). Returns `0x00000013` (NOP) when out of bounds or misaligned.
+
+### 3.2 Instruction Decode and Register Read (ID)
+- **Primary Function:** Decodes opcode/funct fields, reads source registers from `register_file`, computes sign-extended immediates, and evaluates source-register usage for hazard detection.
+- **Microarchitecture:**
+  - Field Slicing: Extracts `opcode` [6:0], `rd` [11:7], `funct3` [14:12], `rs1` [19:15], `rs2` [24:20], and `funct7` [31:25].
+  - `control_unit`: Two-level combinational decoding via `main_decoder` and funct3/funct7 validity gating. Generates nine control lines.
+  - `register_file`: Dual asynchronous read ports sample `rs1` and `rs2`.
+  - **WB-to-ID Internal Bypass:** Solves distance-3 RAW dependencies in the same cycle:
+    $$\text{decode\_rs1\_data} = (\text{wb\_reg\_write} \wedge wb\_rd \neq 0 \wedge wb\_rd == decode\_rs1) \ ? \ wb\_write\_data : register\_read1$$
+    $$\text{decode\_rs2\_data} = (\text{wb\_reg\_write} \wedge wb\_rd \neq 0 \wedge wb\_rd == decode\_rs2) \ ? \ wb\_write\_data : register\_read2$$
+  - `immediate_generator`: Combinational sign-extension for I, S, and B immediate formats.
+  - `hazard_detection_unit`: Inspects the instruction in ID against the load in EX to identify load-use stalls.
+
+### 3.3 Execute and Branch Resolution (EX)
+- **Primary Function:** Executes ALU arithmetic/logical operations, resolves conditional branch outcomes, computes branch target addresses, and applies operand forwarding.
+- **Microarchitecture:**
+  - Forwarding Multiplexers: Two 3-to-1 multiplexers (`forward_a`, `forward_b`) independently select operand sources for ALU inputs.
+  - ALU Source Multiplexer: Selects between forwarded `rs2` data and `idex_immediate` based on `idex_alu_src`.
+  - `alu`: 32-bit arithmetic and logic core executing ADD, SUB, AND, OR, XOR, SLT, and SLTU. Generates `alu_result` and `zero` (`alu_result == 0`).
+  - Branch Adder: Dedicated 32-bit adder computes:
+    $$\text{ex\_branch\_target} = idex\_pc + idex\_immediate$$
+  - Branch Decision Logic: Evaluates conditional branches using the ALU's SUB operation:
+    $$\text{ex\_branch\_taken} = idex\_branch \wedge (idex\_branch\_not\_equal \ ? \ \neg ex\_alu\_zero : ex\_alu\_zero)$$
+  - Store Data Routing: Passes forwarded `rs2` data (`ex_forwarded_rs2`) into `exmem_store_data` so stores can capture forwarded values without stalls.
+
+### 3.4 Memory Access (MEM)
+- **Primary Function:** Executes data memory load and store operations.
+- **Microarchitecture:**
+  - `data_memory`: Word-addressed memory array (256 words).
+  - Address: `exmem_alu_result[31:0]`.
+  - Write Operation: Synchronous write on `posedge clk` gated by `rst_n && exmem_mem_write`. Memory writes occur only if `address[1:0] == 2'b00` and `word_address < WORD_COUNT`.
+  - Read Operation: Asynchronous memory read enabled by `rst_n && exmem_mem_read`. Returns 32-bit read data or 0 for unaligned/disabled accesses.
+  - Pass-Through: Propagates `alu_result`, `rd`, and write-back controls to MEM/WB.
+
+### 3.5 Write-Back (WB)
+- **Primary Function:** Commits the final instruction result into the architectural register file.
+- **Microarchitecture:**
+  - Result Multiplexer:
+    $$\text{wb\_write\_data} = wb\_mem\_to\_reg \ ? \ wb\_mem\_read\_data : wb\_alu\_result$$
+  - Register File Write Commit: At `posedge clk`, `register_file` latches `wb_write_data` into register `wb_rd` when `rst_n && wb_reg_write` is asserted.
+  - Hardwired Zero Guarantee: Writes to $x0$ ($wb\_rd = 5'b00000$) are unconditionally discarded inside `register_file.sv`.
+
+---
+
+## 4. Pipeline Registers and State Propagation
+
+The pipeline contains four synchronous registers. All registers latch inputs on the positive clock edge and reset synchronously when `rst_n` is low. When both flush and stall are asserted, **flush takes strict priority**.
+
+```mermaid
+flowchart LR
+    subgraph IFID_REG["IF/ID Register"]
+        direction TB
+        R1["pc_out <= pc_in"]
+        R2["pc_plus4_out <= pc_plus4_in"]
+        R3["instruction_out <= 32'h00000013 (NOP on flush)"]
+    end
+
+    subgraph IDEX_REG["ID/EX Register"]
+        direction TB
+        R4["pc, pc_plus4"]
+        R5["rs1_data, rs2_data, imm"]
+        R6["rs1, rs2, rd"]
+        R7["alu_control, reg_write, mem_read..."]
+        R8["(All controls reset to 0 on flush)"]
+    end
+
+    subgraph EXMEM_REG["EX/MEM Register"]
+        direction TB
+        R9["alu_result, store_data"]
+        R10["branch_target, branch_taken"]
+        R11["rd, pc_plus4"]
+        R12["mem_read, mem_write, reg_write, mem_to_reg"]
+    end
+
+    subgraph MEMWB_REG["MEM/WB Register"]
+        direction TB
+        R13["mem_read_data, alu_result"]
+        R14["rd, reg_write, mem_to_reg"]
+    end
+```
+
+### 4.1 Pipeline Register Specification Matrix
+
+| Register | Field Name | Width | Synchronous Reset / Flush Value | Stall Action | Flush Trigger | Functional Purpose |
+|---|---|:---:|:---:|:---:|---|---|
+| **IF/ID** | `pc_out` | 32 | `32'h0000_0000` | Holds value | `ex_branch_taken` | PC of fetched instruction |
+| | `pc_plus4_out` | 32 | `32'h0000_0000` | Holds value | `ex_branch_taken` | Sequential PC ($PC + 4$) |
+| | `instruction_out` | 32 | `32'h0000_0013` (NOP) | Holds value | `ex_branch_taken` | Fetched instruction word |
+| **ID/EX** | `pc_out` | 32 | `32'h0000_0000` | -- | `flush_idex` | PC for branch target calculation |
+| | `pc_plus4_out` | 32 | `32'h0000_0000` | -- | `flush_idex` | Return address pass-through |
+| | `rs1_data_out` | 32 | `32'h0000_0000` | -- | `flush_idex` | Source operand 1 value |
+| | `rs2_data_out` | 32 | `32'h0000_0000` | -- | `flush_idex` | Source operand 2 value |
+| | `imm_out` | 32 | `32'h0000_0000` | -- | `flush_idex` | Sign-extended immediate |
+| | `rs1_out` | 5 | `5'b00000` | -- | `flush_idex` | Source register 1 address (for forwarding) |
+| | `rs2_out` | 5 | `5'b00000` | -- | `flush_idex` | Source register 2 address (for forwarding) |
+| | `rd_out` | 5 | `5'b00000` | -- | `flush_idex` | Destination register address |
+| | `alu_control_out` | 3 | `3'b000` | -- | `flush_idex` | ALU operation selector |
+| | `reg_write_out` | 1 | `1'b0` | -- | `flush_idex` | Register write control |
+| | `mem_read_out` | 1 | `1'b0` | -- | `flush_idex` | Memory read control |
+| | `mem_write_out` | 1 | `1'b0` | -- | `flush_idex` | Memory write control |
+| | `branch_out` | 1 | `1'b0` | -- | `flush_idex` | Branch instruction flag |
+| | `branch_not_equal_out` | 1 | `1'b0` | -- | `flush_idex` | BNE vs. BEQ discriminator |
+| | `alu_src_out` | 1 | `1'b0` | -- | `flush_idex` | ALU operand B source selector |
+| | `mem_to_reg_out` | 1 | `1'b0` | -- | `flush_idex` | Write-back multiplexer selector |
+| **EX/MEM**| `alu_result_out` | 32 | `32'h0000_0000` | -- | -- | Computed ALU result / Memory address |
+| | `store_data_out` | 32 | `32'h0000_0000` | -- | -- | Data to write to memory (from forwarded rs2) |
+| | `branch_target_out` | 32 | `32'h0000_0000` | -- | -- | Target PC (observability) |
+| | `branch_taken_out` | 1 | `1'b0` | -- | -- | Branch outcome (observability) |
+| | `rd_out` | 5 | `5'b00000` | -- | -- | Destination register address |
+| | `mem_read_out` | 1 | `1'b0` | -- | -- | Memory read enable |
+| | `mem_write_out` | 1 | `1'b0` | -- | -- | Memory write enable |
+| | `reg_write_out` | 1 | `1'b0` | -- | -- | Register file write enable |
+| | `mem_to_reg_out` | 1 | `1'b0` | -- | -- | Memory to register selector |
+| | `pc_plus4_out` | 32 | `32'h0000_0000` | -- | -- | Pipelined PC+4 |
+| **MEM/WB**| `mem_read_data_out`| 32 | `32'h0000_0000` | -- | -- | Data read from data memory |
+| | `alu_result_out` | 32 | `32'h0000_0000` | -- | -- | Pipelined ALU result |
+| | `rd_out` | 5 | `5'b00000` | -- | -- | Destination register address |
+| | `reg_write_out` | 1 | `1'b0` | -- | -- | Register write enable |
+| | `mem_to_reg_out` | 1 | `1'b0` | -- | -- | Write-back multiplexer selector |
+
+### 4.2 Flush and Stall Mechanics
+1. **IF/ID Flush:** Triggered by `ex_branch_taken`. Clears `pc_out` and `pc_plus4_out` to zero and injects `32'h0000_0013` (canonical `ADDI x0, x0, 0`). This ensures the flushed slot decodes as a harmless NOP.
+2. **ID/EX Flush (Bubble Injection):** Triggered by `flush_idex = branch_taken || load_use_hazard`. Clears all control signals (`reg_write`, `mem_write`, `mem_read`, `branch`) to 0. The slot transforms into an inert bubble that cannot modify register or memory state.
+3. **Stall Holding:** When `stall_ifid` is asserted during a load-use hazard, `if_id` holds its registered contents intact, preserving the instruction awaiting the loaded operand.
+
+---
+
+## 5. Component Interfaces and Control Logic
+
+### 5.1 Arithmetic Logic Unit (`alu`)
+- **Port Interface:**
+  - `input logic [31:0] operand_a`
+  - `input logic [31:0] operand_b`
+  - `input logic [2:0] alu_control`
+  - `output logic [31:0] alu_result`
+  - `output logic zero`
+- **Functionality:**
+  - `zero = (alu_result == 32'b0)`
+
+| `alu_control` | Operation | Implementation Expression | Instruction Usage |
+|:---:|:---:|---|---|
+| `3'b000` | ADD | `operand_a + operand_b` | ADD, ADDI, LW, SW |
+| `3'b001` | SUB | `operand_a - operand_b` | SUB, BEQ, BNE |
+| `3'b010` | AND | `operand_a & operand_b` | Logical AND |
+| `3'b011` | OR | `operand_a \| operand_b` | Logical OR |
+| `3'b100` | XOR | `operand_a ^ operand_b` | Logical XOR |
+| `3'b101` | SLT | `($signed(operand_a) < $signed(operand_b)) ? 1 : 0` | Signed set less than |
+| `3'b110` | SLTU | `(operand_a < operand_b) ? 1 : 0` | Unsigned set less than |
+| `3'b111` | Default | `32'b0` | Reserved |
+
+### 5.2 Register File (`register_file`)
+- **Port Interface:**
+  - `input logic clk`
+  - `input logic write_enable`
+  - `input logic [4:0] read_addr1`, `read_addr2`, `write_addr`
+  - `input logic [31:0] write_data`
+  - `output logic [31:0] read_data1`, `read_data2`
+- **Behavior:**
+  - Storage: 32 registers of 32 bits each (`registers[0:31]`).
+  - Asynchronous Read: Reads update combinational outputs immediately upon address changes. Reading address `5'b00000` unconditionally returns `32'b0`.
+  - Synchronous Write: Updates occur on `posedge clk`. Writes are permitted only if `write_enable` is true and `write_addr != 5'd0`.
+
+### 5.3 Control Unit and Main Decoder (`control_unit`, `main_decoder`)
+The control subsystem uses a two-level decoding architecture. `main_decoder` performs primary opcode decoding, and `control_unit` validates funct3/funct7 fields, zeroing control signals for invalid encodings.
+
+```mermaid
+flowchart LR
+    INST["Instruction [31:0]"] -->|"opcode [6:0]"| MD["main_decoder"]
+    INST -->|"funct3 [14:12], funct7 [31:25]"| CU["control_unit"]
+    MD -->|"Raw Decoded Controls"| CU
+    CU -->|"Validated Execution, Memory & WB Controls"| OUT["Validated Control Bus"]
+```
+
+#### Complete Control Signal Truth Table
+
+| Instruction | `opcode` | `funct3` | `funct7` | `reg_write` | `mem_read` | `mem_write` | `branch` | `branch_not_equal` | `alu_src` | `alu_op` | `alu_control` | `mem_to_reg` |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| **ADD** | `0110011` | `000` | `0000000` | 1 | 0 | 0 | 0 | 0 | 0 | `10` | `000` | 0 |
+| **SUB** | `0110011` | `000` | `0100000` | 1 | 0 | 0 | 0 | 0 | 0 | `10` | `001` | 0 |
+| **ADDI** | `0010011` | `000` | -- | 1 | 0 | 0 | 0 | 0 | 1 | `00` | `000` | 0 |
+| **LW** | `0000011` | `010` | -- | 1 | 1 | 0 | 0 | 0 | 1 | `00` | `000` | 1 |
+| **SW** | `0100011` | `010` | -- | 0 | 0 | 1 | 0 | 0 | 1 | `00` | `000` | 0 |
+| **BEQ** | `1100011` | `000` | -- | 0 | 0 | 0 | 1 | 0 | 0 | `01` | `001` | 0 |
+| **BNE** | `1100011` | `001` | -- | 0 | 0 | 0 | 1 | 1 | 0 | `01` | `001` | 0 |
+| *Invalid* | Other | Any | Any | 0 | 0 | 0 | 0 | 0 | 0 | `00` | `000` | 0 |
+
+### 5.4 Immediate Generator (`immediate_generator`)
+Computes sign-extended 32-bit immediates based on the instruction format:
+- **I-Type (ADDI, LW):** `immediate = {{20{inst[31]}}, inst[31:20]}`
+- **S-Type (SW):** `immediate = {{20{inst[31]}}, inst[31:25], inst[11:7]}`
+- **B-Type (BEQ, BNE):** `immediate = {{19{inst[31]}}, inst[31], inst[7], inst[30:25], inst[11:8], 1'b0}`
+- **Default:** `32'b0`
+
+---
+
+## 6. Forwarding Paths and Priority Arbitration
+
+Forwarding resolves Read-After-Write (RAW) data hazards by routing newly computed values directly to dependent pipeline stages without stalling the processor.
+
+### 6.1 RAW Hazard Classification and Resolution
+
+| Hazard Case | Pipeline Distance | Example Sequence | Resolution Mechanism | Stall Cost |
+|---|:---:|---|---|:---:|
+| **Distance-1 RAW** | 1 cycle | `ADD x1, x2, x3`<br/>`SUB x4, x1, x5` | **EX/MEM to EX Forwarding** (`forward = 2'b10`) | 0 cycles |
+| **Distance-2 RAW** | 2 cycles | `ADD x1, x2, x3`<br/>`NOP`<br/>`SUB x4, x1, x5` | **MEM/WB to EX Forwarding** (`forward = 2'b01`) | 0 cycles |
+| **Distance-3 RAW** | 3 cycles | `ADD x1, x2, x3`<br/>`NOP`<br/>`NOP`<br/>`SUB x4, x1, x5` | **WB-to-ID Internal Bypass** (same-cycle write-through) | 0 cycles |
+| **Store Data RAW** | 1 cycle | `ADD x1, x2, x3`<br/>`SW x1, 0(x4)` | **EX rs2 Forwarding to Store Data** | 0 cycles |
+
+### 6.2 Forwarding Logic and Priority Equations
+
+The `forwarding_unit` evaluates hazard conditions for `rs1` and `rs2` independently.
+
+```mermaid
+flowchart TD
+    START["Evaluate operand rs (rs1 or rs2)"]
+    CHECK_EXMEM{"EX/MEM Hazard?<br/>exmem_reg_write &&<br/>!exmem_mem_read &&<br/>exmem_rd != 0 &&<br/>exmem_rd == rs"}
+    CHECK_MEMWB{"MEM/WB Hazard?<br/>memwb_reg_write &&<br/>memwb_rd != 0 &&<br/>memwb_rd == rs"}
+    FWD_EXMEM["forward = 2'b10<br/>(Select exmem_alu_result)"]
+    FWD_MEMWB["forward = 2'b01<br/>(Select wb_write_data)"]
+    NO_FWD["forward = 2'b00<br/>(Select idex_rs_data)"]
+
+    START --> CHECK_EXMEM
+    CHECK_EXMEM -- Yes --> FWD_EXMEM
+    CHECK_EXMEM -- No --> CHECK_MEMWB
+    CHECK_MEMWB -- Yes --> FWD_MEMWB
+    CHECK_MEMWB -- No --> NO_FWD
+```
+
+#### Boolean Expressions
+
+1. **EX/MEM Forwarding Condition (Priority 1):**
+   $$f_{\text{EX/MEM}}(rs) = exmem\_reg\_write \ \wedge \ \neg exmem\_mem\_read \ \wedge \ (exmem\_rd \neq 5'd0) \ \wedge \ (exmem\_rd == rs)$$
+   When true, the corresponding forward selector is set to `2'b10`, selecting `exmem_alu_result`.
+
+2. **MEM/WB Forwarding Condition (Priority 2):**
+   $$f_{\text{MEM/WB}}(rs) = memwb\_reg\_write \ \wedge \ (memwb\_rd \neq 5'd0) \ \wedge \ (memwb\_rd == rs)$$
+   When true (and $f_{\text{EX/MEM}}(rs)$ is false), the forward selector is set to `2'b01`, selecting `wb_write_data`.
+
+3. **Default (No Forwarding):**
+   If neither condition holds, the selector defaults to `2'b00`, selecting `idex_rs_data`.
+
+### 6.3 Critical Forwarding Rules
+- **Strict Priority of EX/MEM over MEM/WB:** If both EX/MEM and MEM/WB write to the same register $rd$, EX/MEM holds the newer result. Prioritizing EX/MEM guarantees that the instruction in EX receives the most recent architectural state.
+- **x0 Exclusion:** Register $x0$ is hardwired to zero and never produces a forwarded value. The condition `rd != 5'd0` prevents spurious forwarding from operations writing to $x0$.
+- **Load Suppression in EX/MEM:** A load instruction in EX/MEM has not yet read data from `data_memory`. The clause `!exmem_mem_read` prevents forwarding invalid load data from EX/MEM.
+- **Store-Data Forwarding:** `exmem_store_data` is sourced directly from `ex_forwarded_rs2`. A store instruction preceded by an ALU instruction that writes its data register ($rs2$) forwards with zero stall cycles.
+
+---
+
+## 7. Load-Use Hazard Detection and Pipeline Stalling
+
+### 7.1 The Load-Use Hazard Problem
+
+A load instruction (`LW`) retrieves data from memory in the MEM stage. A dependent instruction immediately following the load requires that data in the EX stage. Because the data is not available at the start of EX, hardware cannot forward it backward in time. A one-cycle pipeline bubble must be injected.
+
+```text
+Cycle:          1       2       3       4       5       6
+LW x1, 0(x2):  [IF]    [ID]    [EX]    [MEM]   [WB]
+                                         |
+                                         +--- Data available at end of cycle 4
+                                                | (MEM/WB Forwarding)
+                                                v
+ADD x3, x1, x4:        [IF]    [ID]    [STALL] [EX]    [MEM]   [WB]
+                                 ^
+                                 +--- Data needed at start of cycle 5
+```
+
+### 7.2 Hazard Detection Logic
+
+The `hazard_detection_unit` detects a load-use hazard in the ID stage:
+
+```mermaid
+flowchart TD
+    CHECK_LOAD{"idex_mem_read == 1<br/>&& idex_rd != 0?"}
+    CHECK_RS{"(ifid_uses_rs1 && idex_rd == ifid_rs1) ||<br/>(ifid_uses_rs2 && idex_rd == ifid_rs2)?"}
+    BRANCH{"branch_taken == 1?"}
+    STALL["stall_pc = 1<br/>stall_ifid = 1<br/>flush_idex = 1<br/>(Inject 1-Cycle Bubble)"]
+    REDIRECT["stall_pc = 0<br/>stall_ifid = 0<br/>flush_idex = 1<br/>(Branch Redirect Overrides Stall)"]
+    NORMAL["stall_pc = 0<br/>stall_ifid = 0<br/>flush_idex = 0<br/>(Normal Pipeline Advance)"]
+
+    CHECK_LOAD -- Yes --> CHECK_RS
+    CHECK_LOAD -- No --> NORMAL
+    CHECK_RS -- Yes --> BRANCH
+    CHECK_RS -- No --> NORMAL
+    BRANCH -- No --> STALL
+    BRANCH -- Yes --> REDIRECT
+```
+
+#### Hazard Equation
+
+$$\text{load\_use\_hazard} = idex\_mem\_read \ \wedge \ (idex\_rd \neq 5'd0) \ \wedge \ ((ifid\_uses\_rs1 \wedge idex\_rd == ifid\_rs1) \ \vee \ (ifid\_uses\_rs2 \wedge idex\_rd == ifid\_rs2))$$
+
+#### Source Usage Qualification
+To avoid unnecessary pipeline stalls, `riscv_top` decodes the exact source register requirements:
+- **`uses_rs1`** is asserted for R-type (ADD, SUB), I-type (ADDI, LW), S-type (SW), and B-type (BEQ, BNE).
+- **`uses_rs2`** is asserted only for R-type (ADD, SUB), S-type (SW), and B-type (BEQ, BNE).
+- **ADDI and LW do not use `rs2`:** Bits [24:20] of ADDI and LW instructions are immediate bits, not a register specifier. By qualifying $rs2$ comparisons with `ifid_uses_rs2`, the core avoids spurious stalls when immediate bits coincidentally match `idex_rd`.
+
+### 7.3 Interlock Actions
+When a load-use hazard is detected (and no branch is taken):
+1. **`stall_pc = 1`:** The PC register retains its current value, re-fetching the next sequential instruction.
+2. **`stall_ifid = 1`:** The `if_id` pipeline register retains its contents, holding the dependent instruction in ID.
+3. **`flush_idex = 1`:** The `id_ex` pipeline register is synchronously cleared, converting the instruction in EX into a zero-control bubble.
+
+In the subsequent cycle, the `LW` advances from EX to MEM. Its result is then forwarded from MEM/WB to EX via standard forwarding paths (`forward = 2'b01`).
+
+---
+
+## 8. Branch Resolution and Control Hazard Recovery
+
+### 8.1 Branch Architecture and Prediction Strategy
+
+- **Resolution Stage:** Conditional branches (BEQ, BNE) are fully evaluated in the **EX stage**.
+- **Prediction Policy:** **Static predict-not-taken**. The core fetches instructions sequentially ($PC + 4$) until a branch is resolved.
+- **Penalty:**
+  - **Branch Not-Taken:** 0 stall cycles. The sequentially fetched instructions continue through the pipeline without interruption.
+  - **Branch Taken:** 2 penalty cycles. The two instructions fetched behind the branch (in IF/ID and ID/EX) are flushed.
+
+### 8.2 Branch Evaluation Mechanics
+
+In the EX stage:
+1. **Condition Evaluation:** The ALU subtracts the two operands ($rs1 - rs2$).
+   - `BEQ`: Taken if $ex\_alu\_zero == 1$.
+   - `BNE`: Taken if $ex\_alu\_zero == 0$.
+   $$\text{ex\_branch\_taken} = idex\_branch \wedge (idex\_branch\_not\_equal \ ? \ \neg ex\_alu\_zero : ex\_alu\_zero)$$
+2. **Target Computation:** A dedicated adder computes the PC-relative destination:
+   $$\text{ex\_branch\_target} = idex\_pc + idex\_immediate$$
+
+### 8.3 Taken Branch Recovery Sequence
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant IF as IF Stage (PC & IMEM)
+    participant IFID as IF/ID Register
+    participant IDEX as ID/EX Register
+    participant EX as EX Stage (Branch ALU)
+
+    Note over EX: Cycle N: Branch resolves TAKEN
+    EX->>IF: Redirect PC to ex_branch_target
+    EX->>IFID: Assert flush (Inject canonical NOP 0x00000013)
+    EX->>IDEX: Assert flush_idex (Clear control bits to 0)
+    Note over IF,IDEX: Cycle N+1: Target instruction fetched; slots flushed
+    Note over IF,EX: 2-cycle penalty paid; no wrong-path state committed
+```
+
+### 8.4 Simultaneous Branch Redirect and Load-Use Conflict
+
+If a branch resolves taken in EX at the same time a load-use hazard is detected in ID:
+- The `hazard_detection_unit` explicitly prioritizes the branch redirect:
+  $$\text{stall\_pc} = \text{load\_use\_hazard} \wedge \neg \text{branch\_taken}$$
+  $$\text{stall\_ifid} = \text{load\_use\_hazard} \wedge \neg \text{branch\_taken}$$
+  $$\text{flush\_idex} = \text{branch\_taken} \vee \text{load\_use\_hazard}$$
+- **Result:** The branch redirect overrides the stall. The PC updates immediately to the branch target, and both younger instructions are flushed. The decode-stage instruction that triggered the load-use hazard is on the wrong path and discarded.
+
+---
+
+## 9. Program Termination, Simulation Contract, and Performance Observability
+
+### 9.1 Valid Instructions vs. Program Termination
+
+In real silicon, instruction execution continues indefinitely unless halted by an execution environment. For cycle-accurate simulation:
+- **`IMEM_PROGRAM_LENGTH`:** Parameter defining the number of valid instruction words in the benchmark.
+- **Simulation Validity Flag (`instruction_fetch_valid`):**
+  $$\text{instruction\_fetch\_valid} = (word\_address < PROGRAM\_LENGTH)$$
+- **Canonical NOP Validity:** The instruction `0x00000013` (`ADDI x0, x0, 0`) is a valid architectural instruction. A NOP inside the program bounds executes and retires normally. Fetches beyond `IMEM_PROGRAM_LENGTH` return `0x00000013` with `instruction_fetch_valid = 0`.
+
+### 9.2 Pipeline Validity Tracking
+
+Validity propagates through parallel performance tracking registers aligned with each pipeline stage:
+- `ifid_perf_valid`: Holds on stall; cleared on branch flush.
+- `idex_perf_valid`: Cleared on `flush_idex`; holds `perf_decode_valid` otherwise.
+- `exmem_perf_valid`: Latches `idex_perf_valid`.
+- `memwb_perf_valid`: Latches `exmem_perf_valid`.
+
+### 9.3 Hardware Performance Counters
+
+Integrated non-intrusive counters monitor core execution:
+- **`perf_total_cycles`:** Active execution cycles from initial valid fetch until pipeline drain.
+- **`perf_instructions_retired`:** Count of valid instructions completing the WB stage (`memwb_perf_valid == 1`).
+- **`perf_stall_cycles`:** Count of load-use interlock cycles (`stall_pc == 1`).
+- **`perf_branch_flushes`:** Count of branch redirect events (`ex_branch_taken == 1`).
+- **`perf_taken_branches` / `perf_not_taken_branches`:** Resolved branch outcomes.
+
+#### Performance Metric Invariant
+For any benchmark program of $N$ instructions:
+$$\text{Total Cycles} = N + 4 + \text{Stalls} + (2 \times \text{Taken Branches})$$
+$$\text{CPI} = \frac{\text{Total Cycles}}{\text{Retired Instructions}} = \frac{N + 4 + \text{Stalls} + 2 \times \text{Taken Branches}}{N}$$
+
+---
+
+## 10. Architectural Boundaries and Non-Features
+
+To preserve design clarity, educational focus, and strict verification boundaries, the processor implementation observes the following limits:
+
+1. **RV32I Instruction Scope:** Exclusively implements ADD, SUB, ADDI, LW, SW, BEQ, and BNE. Other integer computational instructions (shifts, logical immediates, SLTI), upper-immediate instructions (LUI, AUIPC), jumps (JAL, JALR), and system instructions (ECALL, EBREAK, CSR) are outside the architecture scope.
+2. **No Traps or Exceptions:** Arithmetic overflow, invalid opcodes, misaligned addresses, and out-of-range memory accesses do not trigger traps or architectural exception vectors.
+3. **Strict Memory Alignment:** Only 32-bit aligned word accesses are supported. Byte (`LB`/`SB`) and halfword (`LH`/`SH`) accesses are unsupported.
+4. **No Cache Hierarchy / Virtual Memory:** Memory lookups access single-cycle static arrays without translation lookaside buffers (TLBs), page tables, or cache miss penalties.
+5. **Technology-Independent RTL:** The core is implemented in pure SystemVerilog without vendor-specific FPGA primitives (e.g., DSP48 slices, Block RAM primitives, I/O buffers).
